@@ -21,6 +21,7 @@ import os
 import re
 import math
 import json
+from typing import Optional
 from collections import deque
 from typing import Deque, Set
 from urllib.parse import urljoin, urlparse
@@ -46,6 +47,104 @@ os.makedirs(RESULTS_DIR, exist_ok=True)
 # ---------- Relevance Engine Utilities ----------
 WORD_RE = re.compile(r"[A-Za-z0-9]+")
 
+# Optional heavy dependencies (transformers + BM25). Use graceful fallback if unavailable.
+try:  # numpy is common, used for cosine/array ops
+    import numpy as np  # type: ignore
+except Exception:  # pragma: no cover - fallback safe
+    np = None  # type: ignore
+
+try:
+    from rank_bm25 import BM25Okapi  # type: ignore
+except Exception:
+    BM25Okapi = None  # type: ignore
+
+_EMBEDDER = None  # lazy-initialized global
+_CROSS_ENCODER = None  # lazy-initialized global
+
+def get_embedder():
+    global _EMBEDDER
+    if _EMBEDDER is not None:
+        return _EMBEDDER
+    try:
+        from sentence_transformers import SentenceTransformer  # type: ignore
+        # Small, fast, good quality general-purpose model
+        _EMBEDDER = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+        return _EMBEDDER
+    except Exception:
+        return None
+
+
+def get_cross_encoder():
+    global _CROSS_ENCODER
+    if _CROSS_ENCODER is not None:
+        return _CROSS_ENCODER
+    try:
+        from sentence_transformers import CrossEncoder  # type: ignore
+        # Lightweight cross-encoder suitable for reranking
+        _CROSS_ENCODER = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+        return _CROSS_ENCODER
+    except Exception:
+        return None
+
+
+def _sigmoid(x: float) -> float:
+    try:
+        return 1.0 / (1.0 + math.exp(-x))
+    except Exception:
+        return 0.5
+
+
+def cross_encoder_refine_score(text: str, seeds: list[str], top_k: int = 8) -> float:
+    """Use a cross-encoder to compute a relevance score over top chunks.
+    Chooses up to top_k chunks (sentences/paragraphs) and returns max score in [0,1].
+    Falls back to 0.0 if unavailable.
+    """
+    model = get_cross_encoder()
+    if model is None:
+        return 0.0
+    # Build chunks
+    sentences = [s.strip() for s in re.split(r"(?<=[\.!?])\s+", text) if s.strip()]
+    if not sentences:
+        sentences = [text[:1500]]
+    # Pick a subset (first N for simplicity; could preselect via BM25)
+    chunks = sentences[:max(1, top_k)]
+    query = ", ".join(seeds)
+    try:
+        pairs = [(query, c) for c in chunks]
+        scores = model.predict(pairs)
+        if isinstance(scores, (list, tuple)):
+            raw = float(max(scores))
+        else:
+            # assume numpy array
+            raw = float(scores.max())
+        return max(0.0, min(1.0, _sigmoid(raw)))
+    except Exception:
+        return 0.0
+
+
+def sigmoid_scale(p: float, k: float = 7.0, center: float = 0.5) -> float:
+    """Sharpen probabilities with a logistic squashing around `center`.
+    p in [0,1] -> sigma(k*(p-center)) in (0,1).
+    Larger k increases separation between low/high relevance.
+    """
+    try:
+        return 1.0 / (1.0 + math.exp(-k * (float(p) - center)))
+    except Exception:
+        return p
+
+
+def embed_texts(texts: list[str]):
+    if not texts:
+        return None
+    embedder = get_embedder()
+    if embedder is None or np is None:
+        return None
+    try:
+        vecs = embedder.encode(texts, normalize_embeddings=True, convert_to_numpy=True)
+        return vecs
+    except Exception:
+        return None
+
 
 def tokenize(text: str) -> list[str]:
     if not text:
@@ -60,27 +159,20 @@ def compute_relevance_score(
     df_map: dict[str, int],
     doc_count: int,
 ) -> float:
-    """Compute a combined relevance score in [0,1] using:
-    - TF-IDF wrt seed words (title occurrences weighted higher)
-    - Phrase position and presence (earlier occurrences + title presence)
-    - Vector cosine similarity between article BOW over seed tokens and seed vector
+    """Stronger, research-grade relevance scoring with multiple signals:
+    - Transformer embeddings similarity (SentenceTransformer all-MiniLM-L6-v2)
+    - BM25 lexical relevance over sentences
+    - Phrase position/presence
+    Fallbacks gracefully if heavy deps are not available.
+    Returns a score clamped to [0,1].
     """
     # Prepare tokens
     tokens = tokenize(text)
     title_tokens = tokenize(title)
-
     if not tokens:
         return 0.0
 
-    # Build TF maps
-    tf: dict[str, int] = {}
-    for tok in tokens:
-        tf[tok] = tf.get(tok, 0) + 1
-    tf_title: dict[str, int] = {}
-    for tok in title_tokens:
-        tf_title[tok] = tf_title.get(tok, 0) + 1
-
-    # Flat set of seed tokens and list of seed phrases (tokenized)
+    # Seed phrases and tokens
     seed_phrases: list[list[str]] = []
     seed_token_set: set[str] = set()
     for s in seeds:
@@ -88,47 +180,24 @@ def compute_relevance_score(
         if sp:
             seed_phrases.append(sp)
             seed_token_set.update(sp)
-
     if not seed_phrases:
-        # With no seeds, treat as relevant
         return 1.0
 
-    # --- TF-IDF component ---
-    tfidf_sum = 0.0
-    for phrase in seed_phrases:
-        # sum token-level tf-idf, with title weight multiplier
-        phrase_score = 0.0
-        for tok in phrase:
-            tf_doc = tf.get(tok, 0)
-            tf_title_boost = 2 * tf_title.get(tok, 0)  # title counts weighted x2
-            tf_total = tf_doc + tf_title_boost
-            # smoothed idf using seen document stats
-            df = df_map.get(tok, 0)
-            idf = math.log((1.0 + max(doc_count, 1)) / (1.0 + df)) + 1.0
-            phrase_score += tf_total * idf
-        tfidf_sum += phrase_score
-    # compress to [0,1]
-    tfidf_score = 1.0 - math.exp(-0.1 * tfidf_sum)
-
-    # --- Phrase position/presence component ---
+    # --- Position/presence component (fast, always available) ---
     pos_scores = []
     n = len(tokens)
-    # quick index for tokens
     index_map: dict[str, list[int]] = {}
     for i, tok in enumerate(tokens):
         index_map.setdefault(tok, []).append(i)
-
     for phrase in seed_phrases:
-        # if phrase is length 1, use index_map directly
         if len(phrase) == 1:
             positions = index_map.get(phrase[0], [])
             if positions:
                 first = positions[0]
                 pos_scores.append(1.0 - (first / max(n, 1)))
             elif phrase[0] in title_tokens:
-                pos_scores.append(1.0)  # strong title presence
+                pos_scores.append(1.0)
         else:
-            # sliding window match for multi-token phrase
             found_idx = None
             for i in range(0, max(n - len(phrase) + 1, 0)):
                 if tokens[i : i + len(phrase)] == phrase:
@@ -137,30 +206,70 @@ def compute_relevance_score(
             if found_idx is not None:
                 pos_scores.append(1.0 - (found_idx / max(n, 1)))
             else:
-                # check title presence for multi-token phrase
                 for j in range(0, max(len(title_tokens) - len(phrase) + 1, 0)):
                     if title_tokens[j : j + len(phrase)] == phrase:
                         pos_scores.append(1.0)
                         break
-
     pos_score = sum(pos_scores) / len(pos_scores) if pos_scores else 0.0
 
-    # --- Vector cosine similarity over seed token dimensions ---
-    if not seed_token_set:
-        vec_score = 0.0
-    else:
-        # Article vector: tf over seed tokens only
-        art_vec = [float(tf.get(t, 0)) for t in seed_token_set]
-        seed_vec = [1.0 for _ in seed_token_set]  # simple seed presence vector
-        # cosine similarity
-        dot = sum(a * b for a, b in zip(art_vec, seed_vec))
-        norm_a = math.sqrt(sum(a * a for a in art_vec))
-        norm_b = math.sqrt(sum(b * b for b in seed_vec))
-        vec_score = (dot / (norm_a * norm_b)) if (norm_a > 0 and norm_b > 0) else 0.0
+    # --- BM25 over sentences (lexical) ---
+    bm25_score = 0.0
+    if BM25Okapi is not None:
+        # Split to sentences roughly
+        sentences = re.split(r"(?<=[\.!?])\s+", text)
+        docs = [tokenize(s) for s in sentences if s.strip()]
+        if docs:
+            bm25 = BM25Okapi(docs)
+            query = list(seed_token_set)
+            try:
+                scores = bm25.get_scores(query)
+                if np is not None:
+                    bm25_raw = float(np.mean(scores))
+                else:
+                    bm25_raw = sum(float(s) for s in scores) / max(len(scores), 1)
+                bm25_score = 1.0 - math.exp(-0.1 * bm25_raw)
+            except Exception:
+                bm25_score = 0.0
 
-    # Weighted combination
-    combined = 0.5 * tfidf_score + 0.2 * pos_score + 0.3 * vec_score
-    # clamp
+    # --- Transformer embeddings (semantic) ---
+    emb_score = 0.0
+    emb_vecs = None
+    if np is not None:
+        # Chunk article to paragraphs/windows for robust max similarity
+        paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
+        # fallback to big chunks if paragraphs too small
+        if not paragraphs:
+            paragraphs = [text[:1500]]
+        # Limit chunks to avoid too-heavy compute
+        chunks = paragraphs[:20]
+        # Build seed repr as average embedding of seed phrases
+        seed_strings = [" ".join(ph) for ph in seed_phrases]
+        # Try embed, fallback silently
+        seed_embs = embed_texts(seed_strings)
+        chunk_embs = embed_texts(chunks)
+        if seed_embs is not None and chunk_embs is not None:
+            try:
+                seed_vec = seed_embs.mean(axis=0)
+                # cosine sim = dot since normalized
+                sims = chunk_embs @ seed_vec
+                emb_score = float(np.clip(np.max(sims), -1.0, 1.0))
+                emb_score = 0.5 * (emb_score + 1.0)  # map [-1,1] -> [0,1]
+            except Exception:
+                emb_score = 0.0
+
+    # If heavy deps missing, approximate with simple TF factor to avoid zeroing out
+    if emb_score == 0.0 and bm25_score == 0.0:
+        # Simple fallback using term overlap
+        tf = {t: 0 for t in seed_token_set}
+        for t in tokens:
+            if t in tf:
+                tf[t] += 1
+        overlap = sum(1 for t, c in tf.items() if c > 0)
+        emb_score = min(1.0, overlap / max(len(seed_token_set), 1))
+
+    # Combine signals
+    # Prioritize semantic similarity, then lexical BM25, then position
+    combined = 0.6 * emb_score + 0.25 * bm25_score + 0.15 * pos_score
     return max(0.0, min(1.0, combined))
 
 
@@ -269,6 +378,7 @@ async def crawl_website(websocket: WebSocket, start_url: str) -> None:
     # Retrieve seeds and threshold from connection state if present
     seeds = getattr(websocket, "_seed_words", None) or []
     threshold = getattr(websocket, "_relevance_threshold", None)
+    mode = getattr(websocket, "_analysis_mode", "balanced")  # fast | balanced | best
     if threshold is None:
         threshold = 0.3  # default threshold in [0,1]
 
@@ -346,7 +456,21 @@ async def crawl_website(websocket: WebSocket, start_url: str) -> None:
             is_relevant = True
             score = 1.0
             if seeds:
+                # Progress logs (terminal + WS)
+                print(f"[relevance] Base scoring (mode={mode}) for: {title}")
+                await safe_send(websocket, "Analyzing relevance: base scoring...")
                 score = compute_relevance_score(text_content, title, seeds, df_map, doc_count)
+                # Optional cross-encoder refinement in 'best' mode
+                if mode == "best":
+                    await safe_send(websocket, "Analyzing relevance: cross-encoder refine...")
+                    print(f"[relevance] Cross-encoder refine for: {title}")
+                    ce_score = cross_encoder_refine_score(text_content, seeds, top_k=8)
+                    # Blend with base score
+                    score = 0.7 * score + 0.3 * ce_score
+                # Apply sigmoid scaling to diversify relevance extremes
+                k_map = {"fast": 5.0, "balanced": 7.0, "best": 9.0}
+                k_val = k_map.get(mode, 7.0)
+                score = sigmoid_scale(score, k=k_val, center=0.5)
                 is_relevant = score >= float(threshold)
                 # Update corpus stats after scoring this doc
                 try:
@@ -410,21 +534,30 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             raw = await websocket.receive_text()
             raw = raw.strip()
             start_url = raw
-            # Try to parse JSON envelope: {url: str, seeds: [str], threshold?: float}
+            # Try to parse JSON envelope: {url: str, seeds: [str], threshold?: float, mode?: str}
             try:
                 cfg = json.loads(raw)
                 if isinstance(cfg, dict) and "url" in cfg:
                     start_url = str(cfg.get("url", "")).strip()
                     seeds = cfg.get("seeds", [])
                     threshold = cfg.get("threshold", None)
+                    mode = cfg.get("mode", None)
                     # attach to websocket for this crawl session
                     websocket._seed_words = [s.strip() for s in seeds if isinstance(s, str) and s.strip()]
                     if threshold is not None:
                         websocket._relevance_threshold = float(threshold)
+                    if mode in {"fast", "balanced", "best"}:
+                        websocket._analysis_mode = mode
+                else:
+                    # Treat as plain URL string
+                    websocket._seed_words = []
+                    websocket._relevance_threshold = 0.3
+                    websocket._analysis_mode = "balanced"
             except Exception:
                 # Not JSON; fall back to plain URL
                 websocket._seed_words = []
                 websocket._relevance_threshold = 0.3
+                websocket._analysis_mode = "balanced"
 
             await crawl_website(websocket, start_url)
     except WebSocketDisconnect:

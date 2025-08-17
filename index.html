@@ -38,6 +38,15 @@
         <input id="thresholdInput" type="range" min="0" max="1" step="0.01" value="0.30" class="w-full accent-cyan-500" />
         <p class="mt-1 text-xs text-gray-500">Pages scoring below this value will be pruned (not saved, no links enqueued).</p>
       </div>
+      <div class="mt-3">
+        <label for="modeSelect" class="block text-sm text-gray-300 mb-1">Analysis mode</label>
+        <select id="modeSelect" class="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-gray-100 focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent">
+          <option value="fast">Fast (lighter, fewer checks)</option>
+          <option value="balanced" selected>Balanced (default)</option>
+          <option value="best">Best (cross-encoder refine; slower)</option>
+        </select>
+        <p class="mt-1 text-xs text-gray-500">Best = highest accuracy (slower); Fast = speed focused.</p>
+      </div>
       <div id="status" class="mt-3 text-sm text-gray-400">Connecting...</div>
     </section>
 
@@ -56,6 +65,7 @@
   const seedWordsInput = document.getElementById('seedWordsInput');
   const thresholdInput = document.getElementById('thresholdInput');
   const thresholdValue = document.getElementById('thresholdValue');
+  const modeSelect = document.getElementById('modeSelect');
 
       let socket = null;
 
@@ -117,13 +127,15 @@
   logContainer.innerHTML = '';
   // Collect seeds and send JSON payload
   const seeds = (seedWordsInput.value || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-        const threshold = Number(thresholdInput.value || 0.3);
-        const payload = { url, seeds, threshold };
+  const threshold = Number(thresholdInput.value || 0.3);
+  const mode = String(modeSelect.value || 'balanced');
+  const payload = { url, seeds, threshold, mode };
   socket.send(JSON.stringify(payload));
         statusDiv.textContent = 'Crawl in progress...';
   // Lock seed words during crawl
   seedWordsInput.readOnly = true;
         thresholdInput.disabled = true;
+  modeSelect.disabled = true;
 
   // Seed words are currently unused; kept for future functionality
       });
