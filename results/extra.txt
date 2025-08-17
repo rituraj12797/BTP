@@ -1,7 +1,0 @@
-the major thing is that we have succesfully built a crawler but to make this crawler intelligent to make it fit to someone's need we will tailor it and for it we will be building a state of the art relevance engine, this relevance engine will be consisting of several methods 
-
-the role of this engine wil be that we can say set some score between 0 and 1 and 
-
-1 TF - IDF Scoring with respect to seed words
-2. Phrase word position and relevance 
-3. vector matching scores ( the whole article will be a desne vector with the seed words being small vectors )

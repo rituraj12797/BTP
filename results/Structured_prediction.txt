@@ -1,0 +1,478 @@
+Supervised machine learning techniques
+Part of a series on
+Machine learning
+and
+data mining
+Paradigms
+Supervised learning
+Unsupervised learning
+Semi-supervised learning
+Self-supervised learning
+Reinforcement learning
+Meta-learning
+Online learning
+Batch learning
+Curriculum learning
+Rule-based learning
+Neuro-symbolic AI
+Neuromorphic engineering
+Quantum machine learning
+Problems
+Classification
+Generative modeling
+Regression
+Clustering
+Dimensionality reduction
+Density estimation
+Anomaly detection
+Data cleaning
+AutoML
+Association rules
+Semantic analysis
+Structured prediction
+Feature engineering
+Feature learning
+Learning to rank
+Grammar induction
+Ontology learning
+Multimodal learning
+Supervised learning
+(
+classification
+•
+regression
+)
+Apprenticeship learning
+Decision trees
+Ensembles
+Bagging
+Boosting
+Random forest
+k
+-NN
+Linear regression
+Naive Bayes
+Artificial neural networks
+Logistic regression
+Perceptron
+Relevance vector machine (RVM)
+Support vector machine (SVM)
+Clustering
+BIRCH
+CURE
+Hierarchical
+k
+-means
+Fuzzy
+Expectation–maximization (EM)
+DBSCAN
+OPTICS
+Mean shift
+Dimensionality reduction
+Factor analysis
+CCA
+ICA
+LDA
+NMF
+PCA
+PGD
+t-SNE
+SDL
+Structured prediction
+Graphical models
+Bayes net
+Conditional random field
+Hidden Markov
+Anomaly detection
+RANSAC
+k
+-NN
+Local outlier factor
+Isolation forest
+Neural networks
+Autoencoder
+Deep learning
+Feedforward neural network
+Recurrent neural network
+LSTM
+GRU
+ESN
+reservoir computing
+Boltzmann machine
+Restricted
+GAN
+Diffusion model
+SOM
+Convolutional neural network
+U-Net
+LeNet
+AlexNet
+DeepDream
+Neural field
+Neural radiance field
+Physics-informed neural networks
+Transformer
+Vision
+Mamba
+Spiking neural network
+Memtransistor
+Electrochemical RAM
+(ECRAM)
+Reinforcement learning
+Q-learning
+Policy gradient
+SARSA
+Temporal difference (TD)
+Multi-agent
+Self-play
+Learning with humans
+Active learning
+Crowdsourcing
+Human-in-the-loop
+Mechanistic interpretability
+RLHF
+Model diagnostics
+Coefficient of determination
+Confusion matrix
+Learning curve
+ROC curve
+Mathematical foundations
+Kernel machines
+Bias–variance tradeoff
+Computational learning theory
+Empirical risk minimization
+Occam learning
+PAC learning
+Statistical learning
+VC theory
+Topological deep learning
+Journals and conferences
+AAAI
+ECML PKDD
+NeurIPS
+ICML
+ICLR
+IJCAI
+ML
+JMLR
+Related articles
+Glossary of artificial intelligence
+List of datasets for machine-learning research
+List of datasets in computer vision and image processing
+Outline of machine learning
+v
+t
+e
+Structured prediction
+or
+structured output learning
+is an
+umbrella term
+for
+supervised
+machine learning
+techniques that involves
+predicting
+structured objects, rather than
+discrete
+or
+real
+values.
+[
+1
+]
+Similar to commonly used supervised learning techniques, structured prediction models are typically trained by means of observed data in which the predicted value is compared to the
+ground truth
+, and this is used to adjust the model parameters. Due to the complexity of the model and the interrelations of predicted variables, the processes of model training and inference are often computationally infeasible, so
+approximate inference
+and learning methods are used.
+Applications
+[
+edit
+]
+An example application is the problem of translating a
+natural language
+sentence into a syntactic representation such as a
+parse tree
+. This can be seen as a structured prediction problem
+[
+2
+]
+in which the structured output domain is the set of all possible parse trees. Structured prediction is used in a wide variety of domains including
+bioinformatics
+,
+natural language processing
+(NLP),
+speech recognition
+, and
+computer vision
+.
+Example: sequence tagging
+[
+edit
+]
+Sequence tagging is a class of problems prevalent in NLP in which input data are often sequential, for instance sentences of text. The sequence tagging problem appears in several guises, such as
+part-of-speech tagging
+(POS tagging) and
+named entity recognition
+. In POS tagging, for example, each word in a sequence must be 'tagged' with a
+class label
+representing the type of word:
+This
+DT
+is
+VBZ
+a
+DT
+tagged
+JJ
+sentence.
+NN
+The main challenge of this problem is to resolve
+ambiguity
+: in the above example, the words "sentence" and "tagged" in English can also be
+verbs
+.
+While this problem can be solved by simply performing
+classification
+of individual
+tokens
+, this approach does not take into account the empirical fact that tags do not occur independently; instead, each tag displays a strong
+conditional dependence
+on the tag of the previous word. This fact can be exploited in a sequence model such as a
+hidden Markov model
+or
+conditional random field
+[
+2
+]
+that predicts the entire tag sequence for a sentence (rather than just individual tags) via the
+Viterbi algorithm
+.
+Techniques
+[
+edit
+]
+Probabilistic
+graphical models
+form a large class of structured prediction models. In particular,
+Bayesian networks
+and
+random fields
+are popular. Other algorithms and models for structured prediction include
+inductive logic programming
+,
+case-based reasoning
+,
+structured SVMs
+,
+Markov logic networks
+,
+Probabilistic Soft Logic
+, and
+constrained conditional models
+. The main techniques are:
+Conditional random fields
+Structured support vector machines
+Structured
+k
+-nearest neighbours
+Recurrent neural networks
+, in particular
+Elman networks
+Transformers
+.
+Structured perceptron
+[
+edit
+]
+One of the easiest ways to understand algorithms for general structured prediction is the structured perceptron by
+Collins
+.
+[
+3
+]
+This algorithm combines the
+perceptron
+algorithm for learning
+linear classifiers
+with an inference algorithm (classically the
+Viterbi algorithm
+when used on sequence data) and can be described abstractly as follows:
+First, define a function
+ϕ
+(
+x
+,
+y
+)
+{\displaystyle \phi (x,y)}
+that maps a training sample
+x
+{\displaystyle x}
+and a candidate prediction
+y
+{\displaystyle y}
+to a vector of length
+n
+{\displaystyle n}
+(
+x
+{\displaystyle x}
+and
+y
+{\displaystyle y}
+may have any structure;
+n
+{\displaystyle n}
+is problem-dependent, but must be fixed for each model). Let
+G
+E
+N
+{\displaystyle GEN}
+be a function that generates candidate predictions.
+Then:
+Let
+w
+{\displaystyle w}
+be a weight vector of length
+n
+{\displaystyle n}
+For a predetermined number of iterations:
+For each sample
+x
+{\displaystyle x}
+in the training set with true output
+t
+{\displaystyle t}
+:
+Make a prediction
+y
+^
+{\displaystyle {\hat {y}}}
+:
+y
+^
+=
+a
+r
+g
+m
+a
+x
+{
+y
+∈
+G
+E
+N
+(
+x
+)
+}
+(
+w
+T
+,
+ϕ
+(
+x
+,
+y
+)
+)
+{\displaystyle {\hat {y}}={\operatorname {arg\,max} }\,\{y\in GEN(x)\}\,(w^{T},\phi (x,y))}
+Update
+w
+{\displaystyle w}
+(from
+y
+^
+{\displaystyle {\hat {y}}}
+towards
+t
+{\displaystyle t}
+):
+w
+=
+w
++
+c
+(
+−
+ϕ
+(
+x
+,
+y
+^
+)
++
+ϕ
+(
+x
+,
+t
+)
+)
+{\displaystyle w=w+c(-\phi (x,{\hat {y}})+\phi (x,t))}
+, where
+c
+{\displaystyle c}
+is the
+learning rate
+.
+In practice, finding the argmax over
+G
+E
+N
+(
+x
+)
+{\displaystyle {GEN}({x})}
+is done using an algorithm such as Viterbi or a
+max-sum
+, rather than an
+exhaustive search
+through an exponentially large set of candidates.
+The idea of learning is similar to that for
+multiclass perceptrons
+.
+References
+[
+edit
+]
+^
+Gökhan BakIr, Ben Taskar, Thomas Hofmann, Bernhard Schölkopf, Alex Smola and SVN Vishwanathan (2007),
+Predicting Structured Data
+, MIT Press.
+^
+a
+b
+Lafferty, J.; McCallum, A.; Pereira, F. (2001).
+"Conditional random fields: Probabilistic models for segmenting and labeling sequence data"
+(PDF)
+.
+Proc. 18th International Conf. on Machine Learning
+. pp.
+282–
+289.
+^
+Collins, Michael (2002).
+Discriminative training methods for hidden Markov models: Theory and experiments with perceptron algorithms
+(PDF)
+. Proc. EMNLP. Vol. 10.
+Noah Smith,
+Linguistic Structure Prediction
+, 2011.
+Michael Collins,
+Discriminative Training Methods for Hidden Markov Models
+, 2002.
+External links
+[
+edit
+]
+Implementation of Collins structured perceptron
+Retrieved from "
+https://en.wikipedia.org/w/index.php?title=Structured_prediction&oldid=1273324430
+"

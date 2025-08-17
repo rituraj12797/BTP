@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import math
+import json
 from collections import deque
 from typing import Deque, Set
 from urllib.parse import urljoin, urlparse
@@ -38,6 +41,137 @@ RESULTS_DIR = os.path.join(BASE_DIR, "results")
 
 # Ensure results directory exists
 os.makedirs(RESULTS_DIR, exist_ok=True)
+
+
+# ---------- Relevance Engine Utilities ----------
+WORD_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+def tokenize(text: str) -> list[str]:
+    if not text:
+        return []
+    return [t.lower() for t in WORD_RE.findall(text)]
+
+
+def compute_relevance_score(
+    text: str,
+    title: str,
+    seeds: list[str],
+    df_map: dict[str, int],
+    doc_count: int,
+) -> float:
+    """Compute a combined relevance score in [0,1] using:
+    - TF-IDF wrt seed words (title occurrences weighted higher)
+    - Phrase position and presence (earlier occurrences + title presence)
+    - Vector cosine similarity between article BOW over seed tokens and seed vector
+    """
+    # Prepare tokens
+    tokens = tokenize(text)
+    title_tokens = tokenize(title)
+
+    if not tokens:
+        return 0.0
+
+    # Build TF maps
+    tf: dict[str, int] = {}
+    for tok in tokens:
+        tf[tok] = tf.get(tok, 0) + 1
+    tf_title: dict[str, int] = {}
+    for tok in title_tokens:
+        tf_title[tok] = tf_title.get(tok, 0) + 1
+
+    # Flat set of seed tokens and list of seed phrases (tokenized)
+    seed_phrases: list[list[str]] = []
+    seed_token_set: set[str] = set()
+    for s in seeds:
+        sp = tokenize(s)
+        if sp:
+            seed_phrases.append(sp)
+            seed_token_set.update(sp)
+
+    if not seed_phrases:
+        # With no seeds, treat as relevant
+        return 1.0
+
+    # --- TF-IDF component ---
+    tfidf_sum = 0.0
+    for phrase in seed_phrases:
+        # sum token-level tf-idf, with title weight multiplier
+        phrase_score = 0.0
+        for tok in phrase:
+            tf_doc = tf.get(tok, 0)
+            tf_title_boost = 2 * tf_title.get(tok, 0)  # title counts weighted x2
+            tf_total = tf_doc + tf_title_boost
+            # smoothed idf using seen document stats
+            df = df_map.get(tok, 0)
+            idf = math.log((1.0 + max(doc_count, 1)) / (1.0 + df)) + 1.0
+            phrase_score += tf_total * idf
+        tfidf_sum += phrase_score
+    # compress to [0,1]
+    tfidf_score = 1.0 - math.exp(-0.1 * tfidf_sum)
+
+    # --- Phrase position/presence component ---
+    pos_scores = []
+    n = len(tokens)
+    # quick index for tokens
+    index_map: dict[str, list[int]] = {}
+    for i, tok in enumerate(tokens):
+        index_map.setdefault(tok, []).append(i)
+
+    for phrase in seed_phrases:
+        # if phrase is length 1, use index_map directly
+        if len(phrase) == 1:
+            positions = index_map.get(phrase[0], [])
+            if positions:
+                first = positions[0]
+                pos_scores.append(1.0 - (first / max(n, 1)))
+            elif phrase[0] in title_tokens:
+                pos_scores.append(1.0)  # strong title presence
+        else:
+            # sliding window match for multi-token phrase
+            found_idx = None
+            for i in range(0, max(n - len(phrase) + 1, 0)):
+                if tokens[i : i + len(phrase)] == phrase:
+                    found_idx = i
+                    break
+            if found_idx is not None:
+                pos_scores.append(1.0 - (found_idx / max(n, 1)))
+            else:
+                # check title presence for multi-token phrase
+                for j in range(0, max(len(title_tokens) - len(phrase) + 1, 0)):
+                    if title_tokens[j : j + len(phrase)] == phrase:
+                        pos_scores.append(1.0)
+                        break
+
+    pos_score = sum(pos_scores) / len(pos_scores) if pos_scores else 0.0
+
+    # --- Vector cosine similarity over seed token dimensions ---
+    if not seed_token_set:
+        vec_score = 0.0
+    else:
+        # Article vector: tf over seed tokens only
+        art_vec = [float(tf.get(t, 0)) for t in seed_token_set]
+        seed_vec = [1.0 for _ in seed_token_set]  # simple seed presence vector
+        # cosine similarity
+        dot = sum(a * b for a, b in zip(art_vec, seed_vec))
+        norm_a = math.sqrt(sum(a * a for a in art_vec))
+        norm_b = math.sqrt(sum(b * b for b in seed_vec))
+        vec_score = (dot / (norm_a * norm_b)) if (norm_a > 0 and norm_b > 0) else 0.0
+
+    # Weighted combination
+    combined = 0.5 * tfidf_score + 0.2 * pos_score + 0.3 * vec_score
+    # clamp
+    return max(0.0, min(1.0, combined))
+
+
+def update_df_stats(text: str, df_map: dict[str, int], seeds: list[str]) -> None:
+    """Update document frequency counts for seed tokens based on this document."""
+    tokens = set(tokenize(text))
+    seed_tokens = set()
+    for s in seeds:
+        seed_tokens.update(tokenize(s))
+    for tok in tokens.intersection(seed_tokens):
+        df_map[tok] = df_map.get(tok, 0) + 1
 
 
 async def safe_send(ws: WebSocket, text: str) -> bool:
@@ -116,11 +250,27 @@ def fetch_page(url: str, timeout: int = 15) -> tuple[str, BeautifulSoup]:
 
 
 async def crawl_website(websocket: WebSocket, start_url: str) -> None:
-    """Perform a BFS crawl up to depth 3 starting from start_url, sending updates via WS."""
+    """Perform a BFS crawl up to depth 3 starting from start_url, sending updates via WS.
+
+    This variant expects that seeds and threshold are provided via the first message
+    from the client in websocket_endpoint (JSON). For backward compatibility, if
+    seeds are not provided, all pages are treated as relevant.
+    """
     # Validate seed URL first
     if not is_valid_wikipedia_link(start_url):
         await safe_send(websocket, "Error: Please provide a valid English Wikipedia article URL.")
         return
+
+    # Runtime state: relevance engine corpus stats
+    # Keep lightweight DF counts across pages in this crawl session
+    df_map: dict[str, int] = {}
+    doc_count: int = 0
+
+    # Retrieve seeds and threshold from connection state if present
+    seeds = getattr(websocket, "_seed_words", None) or []
+    threshold = getattr(websocket, "_relevance_threshold", None)
+    if threshold is None:
+        threshold = 0.3  # default threshold in [0,1]
 
     # BFS data structures
     queue: Deque[tuple[str, int]] = deque()
@@ -192,20 +342,36 @@ async def crawl_website(websocket: WebSocket, start_url: str) -> None:
             if content_div:
                 text_content = content_div.get_text(separator="\n", strip=True)
 
-            # Save the content asynchronously
-            filename = sanitize_filename(title)
-            try:
-                await save_content_async(filename, text_content)
-                # Also include the level in the saved message for clarity
-                if not await safe_send(websocket, f"Saved content to {filename} (level {depth})"):
-                    return
-            except Exception as e:
-                if not await safe_send(websocket, f"An error occurred while saving content for {url}: {e}"):
+            # Relevance gate: if seeds provided, compute a relevance score and prune if below threshold
+            is_relevant = True
+            score = 1.0
+            if seeds:
+                score = compute_relevance_score(text_content, title, seeds, df_map, doc_count)
+                is_relevant = score >= float(threshold)
+                # Update corpus stats after scoring this doc
+                try:
+                    update_df_stats(text_content, df_map, seeds)
+                    doc_count += 1
+                except Exception:
+                    pass
+
+            if is_relevant:
+                # Save the content asynchronously
+                filename = sanitize_filename(title)
+                try:
+                    await save_content_async(filename, text_content)
+                    if not await safe_send(websocket, f"Saved content to {filename} (level {depth}) | relevance={score:.2f}"):
+                        return
+                except Exception as e:
+                    if not await safe_send(websocket, f"An error occurred while saving content for {url}: {e}"):
+                        return
+            else:
+                if not await safe_send(websocket, f"Pruned (low relevance {score:.2f}) -> {url} (level {depth})"):
                     return
 
-            # Extract and enqueue valid links for next level
+            # Extract and enqueue valid links for next level (only if relevant)
             next_depth = depth + 1
-            if next_depth <= 3 and content_div:
+            if is_relevant and next_depth <= 3 and content_div:
                 enq_limit = 20  # cap: explore only first 20 valid anchors from this page
                 enq_count = 0
                 for a in content_div.find_all("a", href=True):
@@ -240,10 +406,26 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         while True:
-            # Wait for a seed URL from the client
-            start_url = await websocket.receive_text()
-            # Normalize trimming
-            start_url = start_url.strip()
+            # Wait for a seed URL or JSON config from the client
+            raw = await websocket.receive_text()
+            raw = raw.strip()
+            start_url = raw
+            # Try to parse JSON envelope: {url: str, seeds: [str], threshold?: float}
+            try:
+                cfg = json.loads(raw)
+                if isinstance(cfg, dict) and "url" in cfg:
+                    start_url = str(cfg.get("url", "")).strip()
+                    seeds = cfg.get("seeds", [])
+                    threshold = cfg.get("threshold", None)
+                    # attach to websocket for this crawl session
+                    websocket._seed_words = [s.strip() for s in seeds if isinstance(s, str) and s.strip()]
+                    if threshold is not None:
+                        websocket._relevance_threshold = float(threshold)
+            except Exception:
+                # Not JSON; fall back to plain URL
+                websocket._seed_words = []
+                websocket._relevance_threshold = 0.3
+
             await crawl_website(websocket, start_url)
     except WebSocketDisconnect:
         # Client disconnected; simply end handler
